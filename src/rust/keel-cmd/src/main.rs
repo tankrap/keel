@@ -43,6 +43,8 @@ fn main() {
         Some("reservations") => run(cmd_reservations(&args[1..])),
         Some("release") => run(cmd_release(&args[1..])),
         Some("verify") => run(cmd_verify(&args[1..])),
+        Some("identity") => run(cmd_identity(&args[1..])),
+        Some("provenance") => run(cmd_provenance(&args[1..])),
         Some("pin") => run(cmd_pin(&args[1..])),
         Some("pins") => run(cmd_pins(&args[1..])),
         Some("sessions") => run(cmd_sessions(&args[1..])),
@@ -159,7 +161,10 @@ fn print_usage() {
          \x20 keel size   [--json]                logical bytes / object counts\n\
          \x20 keel mirror-in <git-repo>  ·  keel mirror-out <dir>  ·  keel import/export\n\
          \x20 keel verify <change> --green|--red\n\
+         \x20 keel identity                          show your signing actor (Ed25519 pubkey)\n\
+         \x20 keel provenance [sign] <change>        sign / verify authorship of a change\n\
          \x20 keel native <commit|status|log|diff>   keel's own store-backed operations\n\
+         \x20 keel native commit -m <msg> --sign     commit and attest authorship\n\
          \x20 keel native diff --semantic [--ast]     operation view: collapse bulk edits, surface anomalies\n\n\
          A running `keeld` for the repo answers briefs warm; otherwise runs in-process."
     );
@@ -403,6 +408,21 @@ fn cmd_commit(args: &[String]) -> io::Result<()> {
     };
     let change = repo.commit_dir(&root, msg, author, ts, session_id).map_err(to_io)?;
     println!("committed {} · {}", short(&change.to_hex()), msg);
+
+    // --sign: attach a cryptographic authorship attestation (Ed25519 over a repo-independent claim),
+    // stored in the aux side-store. This is what makes the change's author non-repudiable, vs the plain
+    // `--author` label. Creates an identity on first use. BEST-EFFORT: the commit has already landed, so
+    // a signing failure only warns — it never fails the command (which would also skip the reserve-free
+    // loop below) or leave the user thinking the commit didn't happen.
+    if has(args, "--sign") {
+        use keel_store::provenance::SignOutcome;
+        match load_or_create_identity().and_then(|(seed, _)| keel_store::provenance::sign_change(repo.store(), &change, &seed).map_err(to_io)) {
+            Ok(SignOutcome::Signed(actor)) => println!("  signed authorship · actor {}", short(&actor)),
+            Ok(SignOutcome::AlreadySigned(actor)) => println!("  already attested · actor {}", short(&actor)),
+            Ok(SignOutcome::ChangeMissing | SignOutcome::BadKey) => eprintln!("keel: warning — could not sign authorship (the commit itself succeeded)"),
+            Err(e) => eprintln!("keel: warning — authorship signing failed: {e} (the commit itself succeeded)"),
+        }
+    }
 
     // Close the reserve→land→free loop, SCOPED to the files this commit actually changed. Releasing
     // the whole agent would (a) free files it reserved but hasn't committed yet, and (b) under the
@@ -3859,6 +3879,137 @@ fn resolve_change(repo: &Repo, s: &str) -> io::Result<ObjectId> {
         0 => Err(io::Error::other(format!("no change matches '{s}'"))),
         _ => Err(io::Error::other(format!("ambiguous change prefix '{s}'"))),
     }
+}
+
+// ── authorship identity + provenance ────────────────────────────────────────────────────────────────
+// A keel identity is an Ed25519 keypair; the actor id IS the public key (hex), matching the hull
+// server's "actor id = pubkey" model, so a signature made here is verifiable there. It lives at
+// $KEEL_IDENTITY, else ~/.keel/identity.json. Provenance is a repo-independent authorship attestation
+// stored in the aux side-store — see keel_store::provenance.
+
+/// Path to the identity file: `$KEEL_IDENTITY` if set, else `~/.keel/identity.json`.
+fn identity_path() -> io::Result<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("KEEL_IDENTITY") {
+        return Ok(std::path::PathBuf::from(p));
+    }
+    let home = std::env::var("HOME").map_err(|_| io::Error::other("no HOME set — set KEEL_IDENTITY to the identity file path"))?;
+    Ok(std::path::PathBuf::from(home).join(".keel").join("identity.json"))
+}
+
+/// `(seed_hex, pubkey_hex)` if a valid identity file exists (the stored pubkey must derive from the
+/// seed — catches a corrupted/edited file), else `None`.
+fn load_identity() -> Option<(String, String)> {
+    let data = std::fs::read_to_string(identity_path().ok()?).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&data).ok()?;
+    let seed = v.get("seed")?.as_str()?.to_string();
+    let pubkey = v.get("pubkey")?.as_str()?.to_string();
+    (keel_store::sign::pubkey_of(&seed).as_deref() == Some(pubkey.as_str())).then_some((seed, pubkey))
+}
+
+/// Load the identity, creating a fresh one on first use. The file is created ATOMICALLY with `0600`
+/// (no default-umask window where the plaintext seed is world-readable), and if a concurrent process
+/// won the create race we re-read the winner rather than clobbering it — so a user's authorship never
+/// silently splits across two keys. The seed is stored in plaintext, like an ssh private key; protect
+/// `~/.keel` as you would `~/.ssh`. (Unix perms only; on Windows set `KEEL_IDENTITY` and rely on
+/// filesystem ACLs — `HOME` isn't set there.)
+fn load_or_create_identity() -> io::Result<(String, String)> {
+    if let Some(id) = load_identity() {
+        return Ok(id);
+    }
+    let path = identity_path()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let seed = keel_store::sign::hex_encode(&keel_store::sign::generate_seed());
+    let pubkey = keel_store::sign::pubkey_of(&seed).ok_or_else(|| io::Error::other("failed to derive identity key"))?;
+    let body = json!({ "v": 1, "seed": seed, "pubkey": pubkey }).to_string();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&path) {
+        Ok(mut f) => {
+            use std::io::Write;
+            f.write_all(body.as_bytes())?;
+            eprintln!("keel: created a new identity at {} (actor {})", path.display(), short(&pubkey));
+            Ok((seed, pubkey))
+        }
+        // A concurrent process created it first — adopt the winner instead of overwriting.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            load_identity().ok_or_else(|| io::Error::other("identity file exists but is unreadable/corrupt"))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `keel identity` — show the current actor (create one on first use).
+fn cmd_identity(args: &[String]) -> io::Result<()> {
+    let (_, pubkey) = load_or_create_identity()?;
+    let path = identity_path()?;
+    if has(args, "--json") {
+        print!("{}", render_json(&json!({ "ok": true, "actor": pubkey, "path": path.display().to_string() })));
+    } else {
+        println!("actor {pubkey}\n  key: {}", path.display());
+    }
+    Ok(())
+}
+
+/// `keel provenance sign <change>` signs authorship; `keel provenance <change>` verifies/shows it.
+fn cmd_provenance(args: &[String]) -> io::Result<()> {
+    let signing = args.first().map(String::as_str) == Some("sign");
+    let scan = if signing { &args[1..] } else { args };
+    let change_ref = scan
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .ok_or_else(|| io::Error::other("usage: keel provenance [sign] <change>"))?;
+    let (_, store) = root_store(args)?;
+    let repo = Repo::open(&store).map_err(to_io)?;
+    let id = resolve_change(&repo, change_ref)?;
+    if signing {
+        use keel_store::provenance::SignOutcome;
+        let (seed, pubkey) = load_or_create_identity()?;
+        let (actor, already) = match keel_store::provenance::sign_change(repo.store(), &id, &seed).map_err(to_io)? {
+            SignOutcome::Signed(a) => (a, false),
+            // Re-signing your own change is a no-op, not an error. A record by a DIFFERENT actor can't be
+            // clobbered — say so plainly instead of pretending we signed.
+            SignOutcome::AlreadySigned(a) if a == pubkey => (a, true),
+            SignOutcome::AlreadySigned(a) => return Err(io::Error::other(format!("already attested by a different actor {}", short(&a)))),
+            SignOutcome::ChangeMissing => return Err(io::Error::other("could not sign (change unreadable)")),
+            SignOutcome::BadKey => return Err(io::Error::other("invalid signing key")),
+        };
+        if has(args, "--json") {
+            print!("{}", render_json(&json!({ "ok": true, "change": id.to_hex(), "actor": actor, "already_signed": already })));
+        } else {
+            println!("{} {} by {}", if already { "already signed" } else { "signed" }, short(&id.to_hex()), short(&actor));
+        }
+        return Ok(());
+    }
+    match keel_store::provenance::verify_change(repo.store(), &id).map_err(to_io)? {
+        None if has(args, "--json") => print!("{}", render_json(&json!({ "ok": true, "change": id.to_hex(), "provenance": null }))),
+        None => println!("{} · no provenance", short(&id.to_hex())),
+        Some(v) if has(args, "--json") => print!(
+            "{}",
+            render_json(&json!({
+                "ok": true, "change": id.to_hex(), "actor": v.actor,
+                "signature_valid": v.signature_valid, "intent_matches": v.intent_matches,
+                "trusted": v.ok(), "ts": v.ts,
+            }))
+        ),
+        // Only present the actor once the signature is proven — an invalid record's claimed actor is
+        // attacker-chosen and meaningless, so don't render it as if it attributes the change.
+        Some(v) if v.ok() => println!("{} · verified ✓ · by {}", short(&id.to_hex()), short(&v.actor)),
+        Some(v) if v.signature_valid => println!("{} · signature ok, intent mismatch ✗ · by {}", short(&id.to_hex()), short(&v.actor)),
+        Some(_) => println!("{} · invalid signature ✗", short(&id.to_hex())),
+    }
+    Ok(())
 }
 
 fn cmd_pin(args: &[String]) -> io::Result<()> {
