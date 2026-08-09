@@ -163,6 +163,7 @@ fn print_usage() {
          \x20 keel verify <change> --green|--red\n\
          \x20 keel identity                          show your signing actor (Ed25519 pubkey)\n\
          \x20 keel provenance [sign] <change>        sign / verify authorship of a change\n\
+         \x20 keel provenance attest --change <id>   sign an external (hull) change id → JSON for hull\n\
          \x20 keel native <commit|status|log|diff>   keel's own store-backed operations\n\
          \x20 keel native commit -m <msg> --sign     commit and attest authorship\n\
          \x20 keel native diff --semantic [--ast]     operation view: collapse bulk edits, surface anomalies\n\n\
@@ -3964,6 +3965,13 @@ fn cmd_identity(args: &[String]) -> io::Result<()> {
 
 /// `keel provenance sign <change>` signs authorship; `keel provenance <change>` verifies/shows it.
 fn cmd_provenance(args: &[String]) -> io::Result<()> {
+    // `attest` signs an EXTERNALLY-supplied change id + intent (e.g. the id a hull server assigned to a
+    // pushed commit, which differs from keel's local change id) and emits the exact JSON hull's
+    // /keel-provenance endpoint accepts — so an agent can pipe it there (`… | curl -X POST -d @- …`)
+    // without keel needing an HTTP client or the change in the local store.
+    if args.first().map(String::as_str) == Some("attest") {
+        return cmd_provenance_attest(&args[1..]);
+    }
     let signing = args.first().map(String::as_str) == Some("sign");
     let scan = if signing { &args[1..] } else { args };
     let change_ref = scan
@@ -4009,6 +4017,59 @@ fn cmd_provenance(args: &[String]) -> io::Result<()> {
         Some(v) if v.signature_valid => println!("{} · signature ok, intent mismatch ✗ · by {}", short(&id.to_hex()), short(&v.actor)),
         Some(_) => println!("{} · invalid signature ✗", short(&id.to_hex())),
     }
+    Ok(())
+}
+
+/// `keel provenance attest --change <hull-id> (--commit <sha> | --intent <text>) [--ts <n>]` — sign a
+/// repo-independent authorship claim over an EXTERNAL change id (the id a hull server assigned, which
+/// differs from keel's local change id) and print the `KeelProvenance` JSON hull's `/keel-provenance`
+/// endpoint accepts. `--commit` reads the git commit message and trims trailing whitespace to match
+/// hull's bridge exactly, so the intent digest lines up; `--intent` supplies it directly. Pipe the
+/// output to hull, e.g. `keel provenance attest --change C --commit HEAD | curl -X POST -d @- \
+/// -H 'authorization: Bearer <tok>' <hull>/api/repos/<t>/<r>/change/C/keel-provenance`.
+fn cmd_provenance_attest(args: &[String]) -> io::Result<()> {
+    let change = flag(args, "--change").ok_or_else(|| io::Error::other("--change <hull change id> is required"))?;
+    let intent = if let Some(sha) = flag(args, "--commit") {
+        // Reject an option-looking value: `sha` is a bare git argument, so `--output=…` etc. would be
+        // interpreted as a git option (arbitrary file write) rather than a revision.
+        if sha.starts_with('-') {
+            return Err(io::Error::other("--commit value must be a revision, not an option"));
+        }
+        // Read the RAW commit object and take the message after the header block, matching hull's bridge
+        // exactly (gix `from_utf8_lossy(headed.message).trim_end()`). Using `cat-file` (not `git log
+        // --format=%B`) avoids git's log-output ENCODING re-interpretation, which would re-encode the
+        // message for a commit carrying an `encoding` header and make the intent digest diverge.
+        let out = std::process::Command::new("git").args(["cat-file", "commit", sha]).output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!("git cat-file failed for commit '{sha}'")));
+        }
+        // The message begins after the first blank line (`\n\n`) that separates headers from the body.
+        let sep = out.stdout.windows(2).position(|w| w == b"\n\n").map(|i| i + 2).unwrap_or(out.stdout.len());
+        String::from_utf8_lossy(&out.stdout[sep..]).trim_end().to_string()
+    } else if let Some(t) = flag(args, "--intent") {
+        t.trim_end().to_string()
+    } else {
+        return Err(io::Error::other("provide --commit <sha> (reads the git message) or --intent <text>"));
+    };
+    let ts: u64 = if has(args, "--ts") {
+        flag(args, "--ts").ok_or_else(|| io::Error::other("--ts requires a unix timestamp value"))?.parse().map_err(|_| io::Error::other("--ts must be a unix timestamp"))?
+    } else {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    };
+    let (seed, actor) = load_or_create_identity()?;
+    let msg = keel_store::provenance::signing_bytes(change, &actor, &intent, ts);
+    let sig = keel_store::sign::sign(&seed, msg.as_bytes()).ok_or_else(|| io::Error::other("signing failed"))?;
+    // The exact wire form hull's KeelProvenance expects. Always JSON — it's meant to be piped.
+    print!(
+        "{}",
+        render_json(&json!({
+            "change": change,
+            "actor": actor,
+            "intent_sha256": keel_store::sign::sha256_hex(intent.as_bytes()),
+            "ts": ts,
+            "sig": sig,
+        }))
+    );
     Ok(())
 }
 
