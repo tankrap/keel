@@ -27,10 +27,25 @@ pub fn signing_bytes(change_hex: &str, actor_hex: &str, intent: &str, ts: u64) -
     )
 }
 
+/// The outcome of [`sign_change`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignOutcome {
+    /// Newly stored our attestation; carries our actor (pubkey hex).
+    Signed(String),
+    /// A record already existed and was kept (put-if-absent — an attestation can't be silently
+    /// overwritten or censored by a later signer). Carries the EXISTING record's claimed actor.
+    AlreadySigned(String),
+    /// The change couldn't be read (nothing to attest).
+    ChangeMissing,
+    /// The seed was not a valid key.
+    BadKey,
+}
+
 /// The result of verifying a change's stored provenance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verified {
-    /// The actor (Ed25519 pubkey hex) the claim names.
+    /// The actor (Ed25519 pubkey hex) the claim NAMES. This is claimed, not proven, until
+    /// [`signature_valid`](Self::signature_valid) — read it only when [`ok`](Self::ok) holds.
     pub actor: String,
     /// The Ed25519 signature checks out for `actor` over the signed claim.
     pub signature_valid: bool,
@@ -47,18 +62,23 @@ impl Verified {
     }
 }
 
+/// The claimed `actor=` field of a stored blob (untrusted until verified).
+fn claimed_actor(blob: &[u8]) -> String {
+    String::from_utf8_lossy(blob).lines().find_map(|l| l.strip_prefix("actor=")).unwrap_or("").to_string()
+}
+
 /// Sign authorship of change `change_id` with the 32-byte seed (hex) and store it in the aux side-store.
 /// Binds to the change's real intent + timestamp (read from the store), so the signature covers what the
-/// change actually is. Returns the signing actor (pubkey hex) on success, or `None` if the change can't
-/// be read or the seed is invalid.
-pub fn sign_change(store: &Store, change_id: &ObjectId, seed_hex: &str) -> Result<Option<String>> {
-    let Some(Object::Change(c)) = store.get(change_id)? else { return Ok(None) };
-    let Some(actor) = sign::pubkey_of(seed_hex) else { return Ok(None) };
+/// change actually is. PUT-IF-ABSENT: an existing attestation is never overwritten (a later signer can't
+/// silently replace or censor an earlier one); re-signing your own change collapses to a no-op.
+pub fn sign_change(store: &Store, change_id: &ObjectId, seed_hex: &str) -> Result<SignOutcome> {
+    let Some(Object::Change(c)) = store.get(change_id)? else { return Ok(SignOutcome::ChangeMissing) };
+    let Some(actor) = sign::pubkey_of(seed_hex) else { return Ok(SignOutcome::BadKey) };
     let msg = signing_bytes(&change_id.to_hex(), &actor, &c.intent, c.timestamp);
-    let Some(sig) = sign::sign(seed_hex, msg.as_bytes()) else { return Ok(None) };
+    let Some(sig) = sign::sign(seed_hex, msg.as_bytes()) else { return Ok(SignOutcome::BadKey) };
     let blob = format!("{msg}\nsig={sig}");
-    store.aux_put(NS, &change_id.0, blob.as_bytes())?;
-    Ok(Some(actor))
+    let (stored, inserted) = store.aux_get_or_insert(NS, &change_id.0, &|| Ok(blob.clone().into_bytes()))?;
+    Ok(if inserted { SignOutcome::Signed(actor) } else { SignOutcome::AlreadySigned(claimed_actor(&stored)) })
 }
 
 /// Verify the provenance stored for `change_id`. `None` if none is stored. Trust requires
@@ -110,6 +130,8 @@ mod tests {
             .unwrap()
     }
 
+    const SEED2: &str = "0000000000000000000000000000000000000000000000000000000000000002";
+
     #[test]
     fn sign_then_verify_round_trip() {
         let d = TmpDir::new();
@@ -117,7 +139,10 @@ mod tests {
         let id = commit(&store, "add the widget");
         // nothing signed yet
         assert!(verify_change(&store, &id).unwrap().is_none());
-        let actor = sign_change(&store, &id, SEED).unwrap().expect("signs");
+        let actor = match sign_change(&store, &id, SEED).unwrap() {
+            SignOutcome::Signed(a) => a,
+            other => panic!("expected Signed, got {other:?}"),
+        };
         assert_eq!(actor, sign::pubkey_of(SEED).unwrap());
         let v = verify_change(&store, &id).unwrap().expect("has provenance");
         assert!(v.ok(), "valid signature bound to this change: {v:?}");
@@ -126,12 +151,59 @@ mod tests {
     }
 
     #[test]
+    fn an_existing_attestation_is_not_overwritten() {
+        // put-if-absent: a second signer (different key) can't replace the first's attestation.
+        let d = TmpDir::new();
+        let store = Store::open(&d.0).unwrap();
+        let id = commit(&store, "x");
+        let first = sign::pubkey_of(SEED).unwrap();
+        assert!(matches!(sign_change(&store, &id, SEED).unwrap(), SignOutcome::Signed(_)));
+        match sign_change(&store, &id, SEED2).unwrap() {
+            SignOutcome::AlreadySigned(a) => assert_eq!(a, first, "the first signer's record is kept"),
+            other => panic!("expected AlreadySigned, got {other:?}"),
+        }
+        // and the stored record still verifies as the FIRST actor
+        assert_eq!(verify_change(&store, &id).unwrap().unwrap().actor, first);
+    }
+
+    #[test]
+    fn actor_field_must_match_the_signing_key() {
+        // A blob naming actor Y but signed by X's key must NOT verify — `actor` is taken from the signed
+        // bytes and the signature is checked against it, so you can't claim to be someone else.
+        let d = TmpDir::new();
+        let store = Store::open(&d.0).unwrap();
+        let id = commit(&store, "x");
+        let victim = sign::pubkey_of(SEED2).unwrap(); // the actor we'll falsely claim
+        // craft a blob that claims `victim` but sign the bytes with SEED (the attacker's key)
+        let msg = signing_bytes(&id.to_hex(), &victim, "x", 42);
+        let sig = sign::sign(SEED, msg.as_bytes()).unwrap();
+        store.aux_put(NS, &id.0, format!("{msg}\nsig={sig}").as_bytes()).unwrap();
+        let v = verify_change(&store, &id).unwrap().unwrap();
+        assert!(!v.signature_valid, "the signature is by SEED, not by the claimed victim key");
+        assert!(!v.ok());
+    }
+
+    #[test]
+    fn a_valid_signature_only_proves_the_signer_holds_the_key() {
+        // Trust-model clarity: anyone can produce a VALID attestation for a correct change+intent under
+        // THEIR OWN key. ok() means "this actor signed it", NOT "this actor is a specific trusted person"
+        // — that judgment (repo membership etc.) is the consumer's, layered on top.
+        let d = TmpDir::new();
+        let store = Store::open(&d.0).unwrap();
+        let id = commit(&store, "x");
+        assert!(matches!(sign_change(&store, &id, SEED2).unwrap(), SignOutcome::Signed(_)));
+        let v = verify_change(&store, &id).unwrap().unwrap();
+        assert!(v.ok(), "a self-signed-under-own-key attestation is cryptographically valid");
+        assert_eq!(v.actor, sign::pubkey_of(SEED2).unwrap());
+    }
+
+    #[test]
     fn provenance_is_bound_to_the_change_and_its_intent() {
         let d = TmpDir::new();
         let store = Store::open(&d.0).unwrap();
         let a = commit(&store, "intent A");
         let b = commit(&store, "intent B");
-        sign_change(&store, &a, SEED).unwrap().unwrap();
+        let _ = sign_change(&store, &a, SEED).unwrap();
         // a's provenance verifies for a...
         assert!(verify_change(&store, &a).unwrap().unwrap().ok());
         // ...and lifting a's blob onto b (different id + intent) would not verify: store b's aux from a.
@@ -147,7 +219,7 @@ mod tests {
         let d = TmpDir::new();
         let store = Store::open(&d.0).unwrap();
         let id = commit(&store, "original intent");
-        sign_change(&store, &id, SEED).unwrap().unwrap();
+        let _ = sign_change(&store, &id, SEED).unwrap();
         // Hand-craft a blob whose signed change id is correct but whose intent digest is for other text,
         // signed by the same key — signature_valid is true, but intent_matches is false.
         let actor = sign::pubkey_of(SEED).unwrap();
