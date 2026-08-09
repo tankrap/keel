@@ -4030,21 +4030,31 @@ fn cmd_provenance(args: &[String]) -> io::Result<()> {
 fn cmd_provenance_attest(args: &[String]) -> io::Result<()> {
     let change = flag(args, "--change").ok_or_else(|| io::Error::other("--change <hull change id> is required"))?;
     let intent = if let Some(sha) = flag(args, "--commit") {
-        // Read the commit message via git and trim_end — byte-for-byte what hull's bridge stores as the
-        // change intent (keel-git bridge: from_utf8_lossy(message).trim_end()).
-        let out = std::process::Command::new("git").args(["log", "-1", "--format=%B", sha]).output()?;
-        if !out.status.success() {
-            return Err(io::Error::other(format!("git log failed for commit '{sha}'")));
+        // Reject an option-looking value: `sha` is a bare git argument, so `--output=…` etc. would be
+        // interpreted as a git option (arbitrary file write) rather than a revision.
+        if sha.starts_with('-') {
+            return Err(io::Error::other("--commit value must be a revision, not an option"));
         }
-        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+        // Read the RAW commit object and take the message after the header block, matching hull's bridge
+        // exactly (gix `from_utf8_lossy(headed.message).trim_end()`). Using `cat-file` (not `git log
+        // --format=%B`) avoids git's log-output ENCODING re-interpretation, which would re-encode the
+        // message for a commit carrying an `encoding` header and make the intent digest diverge.
+        let out = std::process::Command::new("git").args(["cat-file", "commit", sha]).output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(format!("git cat-file failed for commit '{sha}'")));
+        }
+        // The message begins after the first blank line (`\n\n`) that separates headers from the body.
+        let sep = out.stdout.windows(2).position(|w| w == b"\n\n").map(|i| i + 2).unwrap_or(out.stdout.len());
+        String::from_utf8_lossy(&out.stdout[sep..]).trim_end().to_string()
     } else if let Some(t) = flag(args, "--intent") {
         t.trim_end().to_string()
     } else {
         return Err(io::Error::other("provide --commit <sha> (reads the git message) or --intent <text>"));
     };
-    let ts: u64 = match flag(args, "--ts") {
-        Some(s) => s.parse().map_err(|_| io::Error::other("--ts must be a unix timestamp"))?,
-        None => SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+    let ts: u64 = if has(args, "--ts") {
+        flag(args, "--ts").ok_or_else(|| io::Error::other("--ts requires a unix timestamp value"))?.parse().map_err(|_| io::Error::other("--ts must be a unix timestamp"))?
+    } else {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
     };
     let (seed, actor) = load_or_create_identity()?;
     let msg = keel_store::provenance::signing_bytes(change, &actor, &intent, ts);
